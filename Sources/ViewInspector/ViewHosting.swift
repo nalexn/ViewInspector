@@ -168,13 +168,21 @@ private extension ViewHosting {
     
     #if os(macOS)
     static func makeWindow() -> NSWindow {
-        let window = NSWindow(
+        let window = OffscreenHostingWindow(
             contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
             styleMask: [.titled, .resizable, .miniaturizable, .closable],
             backing: .buffered,
             defer: false)
         installRootViewController(window)
-        window.makeKeyAndOrderFront(window)
+        // Keep the window ordered so hosted views can lay out and receive focus.
+        window.alphaValue = 0
+        window.animationBehavior = .none
+        window.isExcludedFromWindowsMenu = true
+        window.collectionBehavior = [.stationary, .ignoresCycle]
+        let rightmostScreenEdge = NSScreen.screens.map(\.frame.maxX).max() ?? 0
+        window.setFrameOrigin(NSPoint(x: rightmostScreenEdge + 1, y: 0))
+        window.orderBack(nil)
+        window.makeKey()
         window.layoutIfNeeded()
         return window
     }
@@ -268,9 +276,19 @@ private extension NSLayoutConstraint {
 }
 #endif
 
-// MARK: - RootViewController for macOS
+// MARK: - macOS hosting
 
 #if os(macOS)
+@MainActor
+private final class OffscreenHostingWindow: NSWindow {
+    override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        // AppKit otherwise moves the offscreen frame back onto a display.
+        frameRect
+    }
+}
+
 @available(iOS 13.0, macOS 10.15, tvOS 13.0, *)
 private class RootViewController: NSViewController {
 
