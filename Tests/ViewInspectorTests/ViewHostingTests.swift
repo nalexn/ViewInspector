@@ -1,6 +1,8 @@
 import XCTest
 import SwiftUI
-#if canImport(UIKit)
+#if os(macOS)
+import AppKit
+#elseif canImport(UIKit)
 import UIKit
 #endif
 
@@ -10,6 +12,34 @@ import UIKit
 @MainActor
 @available(iOS 13.0, macOS 10.15, tvOS 13.0, *)
 final class ViewHostingTests: XCTestCase {
+
+    func testMacOSHostingWindowStaysOffscreenWithoutActivatingTheApp() throws {
+        let wasActive = NSApplication.shared.isActive
+        weak var hostedWindow: NSWindow?
+        ViewHosting.host(view: HostingWindowProbe { hostedWindow = $0 })
+        defer { ViewHosting.expel() }
+        let window = try XCTUnwrap(hostedWindow)
+
+        func assertHostingWindow() {
+            XCTAssertTrue(window.isVisible, "the window remains ordered for layout")
+            XCTAssertEqual(window.alphaValue, 0)
+            XCTAssertEqual(window.animationBehavior, .none)
+            XCTAssertTrue(window.canBecomeKey, "hosted controls retain key-window eligibility")
+            XCTAssertFalse(window.canBecomeMain)
+            XCTAssertFalse(NSScreen.screens.contains { $0.frame.intersects(window.frame) })
+            XCTAssertEqual(NSApplication.shared.isActive, wasActive)
+        }
+
+        assertHostingWindow()
+        let originalFrame = window.frame
+        defer { window.setFrame(originalFrame, display: false) }
+        window.setContentSize(NSSize(width: 640, height: 480))
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        assertHostingWindow()
+        let content = try XCTUnwrap(window.contentView)
+        XCTAssertEqual(content.bounds.size, NSSize(width: 640, height: 480))
+    }
 
     func testNSViewUpdate() throws {
         let exp = XCTestExpectation(description: "updateNSView")
@@ -114,6 +144,28 @@ final class ViewHostingTests: XCTestCase {
         ViewHosting.host(view: sut)
         defer { ViewHosting.expel() }
         wait(for: [exp], timeout: 0.2)
+    }
+}
+
+@MainActor
+private struct HostingWindowProbe: NSViewRepresentable {
+    let windowDidChange: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NativeView {
+        let view = NativeView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        view.windowDidChange = windowDidChange
+        return view
+    }
+
+    func updateNSView(_ view: NativeView, context: Context) { }
+
+    final class NativeView: NSView {
+        var windowDidChange: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            windowDidChange?(window)
+        }
     }
 }
 #elseif os(iOS) || os(tvOS)
