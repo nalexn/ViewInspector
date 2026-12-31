@@ -1,6 +1,9 @@
 import SwiftUI
 import Observation
 
+@_silgen_name("swift_getTypeContextDescriptor")
+private func swift_getTypeContextDescriptor(_ metadata: UnsafeRawPointer) -> UnsafeRawPointer?
+
 // MARK: - EnvironmentObject injection
 
 @available(iOS 13.0, macOS 10.15, tvOS 13.0, *)
@@ -30,43 +33,120 @@ internal enum EnvironmentInjection {
     }
 
     private static func injectEnvironmentObject<T>(_ environmentObject: AnyObject, into entity: T) -> T {
-        let type = "SwiftUI.EnvironmentObject<\(Inspector.typeName(value: environmentObject, namespaced: true))>"
-        let mirror = Mirror(reflecting: entity)
-        guard let label = mirror.children
-                .first(where: {
-                    Inspector.typeName(value: $0.value, namespaced: true) == type
-                })?.label
+        // A custom mirror does not have to describe the stored properties.
+        guard !(entity is CustomReflectable) else { return entity }
+        let objectType: AnyObject.Type = type(of: environmentObject)
+        // Reflection reports the value of a property however it is stored, so an `Any` that holds an
+        // `EnvironmentObject` looks like one. Only a property declared as `EnvironmentObject` is stored inline.
+        // The function is local, as a private static generic method crashes swift-frontend 6.3.3 here.
+        func matchesTarget<Declared>(_ value: Declared) -> Bool {
+            guard let wrapperType = Declared.self as? AnyEnvironmentObject.Type else { return false }
+            return wrapperType.matches(objectType: objectType)
+        }
+        let children = Array(Mirror(reflecting: entity).children)
+        guard let fields = structFields(for: T.self),
+              fields.count == children.count
         else { return entity }
+        let targetOffsets = zip(children, fields).compactMap { child, field -> Int? in
+            guard let label = child.label,
+                  label == field.name,
+                  _openExistential(child.value, do: matchesTarget)
+            else { return nil }
+            return field.offset
+        }
+        guard !targetOffsets.isEmpty else { return entity }
         let envObjSize = EnvObject.structSize
+        let envObjAlign = MemoryLayout<EnvObject.Forgery>.alignment
+        guard MemoryLayout<EnvObject.Forgery>.size == envObjSize else { return entity }
         let viewSize = MemoryLayout<T>.size
-        var offset = MemoryLayout<T>.stride - envObjSize
-        let step = MemoryLayout<T>.alignment
-        while offset + envObjSize > viewSize {
-            offset -= step
-        }
-        return withUnsafeBytes(of: EnvObject.Forgery(object: nil)) { reference in
-            while offset >= 0 {
-                var copy = entity
-                withUnsafeMutableBytes(of: &copy) { bytes in
-                    guard bytes[offset..<offset + envObjSize].elementsEqual(reference)
-                    else { return }
-                    let rawPointer = bytes.baseAddress! + offset + EnvObject.seedOffset
-                    let pointerToValue = rawPointer.assumingMemoryBound(to: Int.self)
-                    pointerToValue.pointee = -1
+        var copy = entity
+        withUnsafeBytes(of: EnvObject.Forgery(object: nil)) { reference in
+            withUnsafeMutableBytes(of: &copy) { bytes in
+                guard let baseAddress = bytes.baseAddress else { return }
+                let source = UnsafeMutablePointer<EnvObject.Forgery>.allocate(capacity: 1)
+                defer { source.deallocate() }
+                for offset in targetOffsets {
+                    let destination = baseAddress + offset
+                    guard offset >= 0,
+                          offset + envObjSize <= viewSize,
+                          offset + envObjSize <= bytes.count,
+                          Int(bitPattern: destination) % envObjAlign == 0,
+                          bytes[offset..<offset + envObjSize].elementsEqual(reference)
+                    else { continue }
+                    // The existing bytes are all zeros (nil store, zero seed), so moving a
+                    // newly retained forgery in preserves ARC balance without touching other fields.
+                    source.initialize(to: .init(object: environmentObject))
+                    destination.copyMemory(from: source, byteCount: envObjSize)
                 }
-                if let seed = try? Inspector.attribute(path: label + "|_seed", value: copy, type: Int.self),
-                   seed == -1 {
-                    withUnsafeMutableBytes(of: &copy) { bytes in
-                        let rawPointer = bytes.baseAddress! + offset
-                        let pointerToValue = rawPointer.assumingMemoryBound(to: EnvObject.Forgery.self)
-                        pointerToValue.pointee = .init(object: environmentObject)
-                    }
-                    return copy
-                }
-                offset -= step
             }
-            return entity
         }
+        return copy
+    }
+
+    private struct StructField {
+        let name: String
+        let offset: Int
+    }
+
+    /// Reads stored field names and concrete byte offsets from Swift struct metadata
+    /// (`TargetStructMetadata` -> `TargetStructDescriptor` -> `FieldDescriptor` + field offset vector).
+    /// Returns `nil` for non-structs, empty structs, stripped reflection metadata, or unexpected ABI layouts.
+    private static func structFields<T>(for _: T.Type) -> [StructField]? {
+        let metadata = unsafeBitCast(T.self, to: UnsafeRawPointer.self)
+        let structMetadataKind: UInt = 0x200
+        guard metadata.load(as: UInt.self) == structMetadataKind else { return nil }
+        // Use the Swift runtime ABI entrypoint so TargetValueMetadata.Description is authenticated on arm64e.
+        guard let descriptor = swift_getTypeContextDescriptor(metadata) else { return nil }
+        // TargetContextDescriptor: Flags (UInt32) at +0; ContextDescriptorKind::Struct is 17.
+        let structContextKind: UInt32 = 17
+        guard (descriptor.load(as: UInt32.self) & 0x1F) == structContextKind else { return nil }
+        // TargetTypeContextDescriptor: Fields relative direct pointer (Int32) at +16.
+        // TargetStructDescriptor: NumFields (UInt32) at +20, FieldOffsetVectorOffset (UInt32) at +24.
+        let fieldsRelOffset = descriptor.load(fromByteOffset: 16, as: Int32.self)
+        let numFields = descriptor.load(fromByteOffset: 20, as: UInt32.self)
+        let fieldOffsetVectorOffset = descriptor.load(fromByteOffset: 24, as: UInt32.self)
+        guard fieldsRelOffset != 0,
+              fieldOffsetVectorOffset != 0,
+              let fieldCount = Int(exactly: numFields),
+              let vectorIndex = Int(exactly: fieldOffsetVectorOffset),
+              let offsetsBase = checkedMultiply(vectorIndex, MemoryLayout<UnsafeRawPointer>.size)
+        else { return nil }
+        let fieldDescriptor = descriptor.advanced(by: 16 + Int(fieldsRelOffset))
+        // FieldDescriptor: Kind (UInt16) at +8 (Struct = 0), FieldRecordSize (UInt16) at +10, NumFields (UInt32) at +12.
+        let structFieldDescriptorKind: UInt16 = 0
+        let fieldRecordSize = Int(fieldDescriptor.load(fromByteOffset: 10, as: UInt16.self))
+        guard fieldDescriptor.load(fromByteOffset: 8, as: UInt16.self) == structFieldDescriptorKind,
+              fieldRecordSize >= 12,
+              fieldRecordSize.isMultiple(of: MemoryLayout<Int32>.alignment),
+              fieldDescriptor.load(fromByteOffset: 12, as: UInt32.self) == numFields
+        else { return nil }
+        let recordsStart = fieldDescriptor.advanced(by: 16)
+        var fields: [StructField] = []
+        fields.reserveCapacity(fieldCount)
+        for index in 0..<fieldCount {
+            guard let recordOffset = checkedMultiply(index, fieldRecordSize),
+                  let entryOffset = checkedMultiply(index, MemoryLayout<UInt32>.size),
+                  let offsetByte = checkedAdd(offsetsBase, entryOffset)
+            else { return nil }
+            let record = recordsStart.advanced(by: recordOffset)
+            // FieldRecord: Flags at +0, MangledTypeName at +4, FieldName relative direct pointer (Int32) at +8.
+            let nameRelOffset = record.load(fromByteOffset: 8, as: Int32.self)
+            guard nameRelOffset != 0 else { return nil }
+            let namePtr = record.advanced(by: 8 + Int(nameRelOffset)).assumingMemoryBound(to: CChar.self)
+            let offset = Int(metadata.load(fromByteOffset: offsetByte, as: UInt32.self))
+            fields.append(StructField(name: String(cString: namePtr), offset: offset))
+        }
+        return fields
+    }
+
+    private static func checkedMultiply(_ lhs: Int, _ rhs: Int) -> Int? {
+        let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        return overflow ? nil : value
+    }
+
+    private static func checkedAdd(_ lhs: Int, _ rhs: Int) -> Int? {
+        let (value, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? nil : value
     }
 
     /// Injects the values of the enclosing `.environment(keyPath, value)` modifiers in the
@@ -264,6 +344,20 @@ extension SwiftUI.Environment: EnvironmentPropertyWrapper {
                     && bytes[offset + size - 1] == discriminator
             }
         }
+    }
+}
+
+@available(iOS 13.0, macOS 10.15, tvOS 13.0, *)
+private protocol AnyEnvironmentObject {
+    static func matches(objectType: AnyObject.Type) -> Bool
+}
+
+@available(iOS 13.0, macOS 10.15, tvOS 13.0, *)
+extension SwiftUI.EnvironmentObject: AnyEnvironmentObject {
+    static func matches(objectType: AnyObject.Type) -> Bool {
+        return ObjectType.self == objectType
+            && MemoryLayout<Self>.size == EnvObject.structSize
+            && MemoryLayout<Self>.alignment == MemoryLayout<EnvObject.Forgery>.alignment
     }
 }
 
